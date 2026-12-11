@@ -1,13 +1,15 @@
 use crate::{
     daemon, files,
     podman::{
-        commit_container, create_container, get_container, get_image, is_container_running,
-        start_daemon, validate_container_prerequisites, wait_for_podman, wait_for_podman_async,
+        Container, ContainerState, commit_container, create_container, get_container,
+        get_container_wayland_socket, get_image, is_container_running, start_daemon,
+        validate_container_prerequisites, wait_for_podman, wait_for_podman_async,
     },
     settings::LitterboxSettings,
     utils::{podman_name, trace_arguments},
+    wayland::{self, Action, WaylandSocket},
 };
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
 use log::{debug, info, warn};
 use nix::unistd::{Pid, getgid, getuid};
@@ -120,6 +122,7 @@ impl Command {
         // every enter so that edits to the RON file take effect without having
         // to run `litterbox build` again.
         let settings = LitterboxSettings::load(&self.name)?;
+        let mut recreated = false;
 
         if let Some(settings) = settings.as_ref()
             && container.labels.settings.as_deref() != Some(settings.fingerprint().as_str())
@@ -131,36 +134,23 @@ impl Command {
                     self.name
                 );
             } else {
-                // Check before committing so that a missing build artifact does
-                // not retag the image for nothing.
-                validate_container_prerequisites()?;
-
-                let container_name = container
-                    .names
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| anyhow!("Container for '{}' has no name", self.name))?;
-                let image_name = get_image(&self.name)?
-                    .and_then(|image| image.names.into_iter().next())
-                    .ok_or_else(|| anyhow!("No image found for '{}'", self.name))?;
-
                 info!(
                     "Settings for '{}' changed; recreating container...",
                     self.name
                 );
 
-                // Preserve changes made inside the container (outside the
-                // bind-mounted home directory) before the container is
-                // replaced.
-                commit_container(&container.id, &image_name)?;
-
-                create_container(&self.name, &container_name, &image_name, settings)?;
-
-                container = get_container(&self.name)?
-                    .ok_or_else(|| anyhow!("No container found for '{}'", self.name))?;
+                container = recreate_container(&self.name, &container, settings)?;
+                recreated = true;
 
                 info!("Container recreated with the new settings.");
             }
+        }
+
+        // The Wayland socket is baked into the container when it is created,
+        // but its name can change from one login session to the next. A
+        // container that was just recreated already uses the current socket.
+        if !recreated {
+            container = refresh_wayland_socket(&self.name, container, settings.as_ref())?;
         }
 
         let container_id = container.id;
@@ -204,6 +194,104 @@ impl Command {
         files::remove_pid_from_session_lockfile(&session_lock, my_pid)?;
 
         Ok(())
+    }
+}
+
+/// Replace a stopped container with a new one created from the given
+/// settings, keeping the changes made inside the old one.
+fn recreate_container(
+    lbx_name: &str,
+    container: &Container,
+    settings: &LitterboxSettings,
+) -> Result<Container> {
+    // Check before committing so that a missing build artifact does not retag
+    // the image for nothing.
+    validate_container_prerequisites()?;
+
+    let container_name = container
+        .names
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow!("Container for '{lbx_name}' has no name"))?;
+    let image_name = get_image(lbx_name)?
+        .and_then(|image| image.names.into_iter().next())
+        .ok_or_else(|| anyhow!("No image found for '{lbx_name}'"))?;
+
+    // Preserve changes made inside the container (outside the bind-mounted
+    // home directory) before the container is replaced.
+    commit_container(&container.id, &image_name)?;
+
+    create_container(lbx_name, &container_name, &image_name, settings)?;
+
+    get_container(lbx_name)?.ok_or_else(|| anyhow!("No container found for '{lbx_name}'"))
+}
+
+/// Make sure that the container refers to the Wayland socket of the current
+/// session, re-creating it if the socket changed since it was created.
+///
+/// A failure to find out what the container was created with is not fatal: the
+/// container is then used as it is, which is what happened before this check
+/// existed.
+fn refresh_wayland_socket(
+    lbx_name: &str,
+    container: Container,
+    settings: Option<&LitterboxSettings>,
+) -> Result<Container> {
+    let recorded = match get_container_wayland_socket(&container.id) {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            warn!("Could not determine the Wayland socket of '{lbx_name}': {e:#}");
+            return Ok(container);
+        }
+    };
+
+    let current = match WaylandSocket::from_env() {
+        Ok(socket) => socket.map(|socket| socket.host_path),
+        Err(e) => {
+            warn!("Ignoring the Wayland socket of the current session: {e:#}");
+            None
+        }
+    };
+
+    let running = container.state == ContainerState::Running;
+
+    match wayland::decide(recorded.as_deref(), current.as_deref(), running, |path| {
+        path.exists()
+    }) {
+        Action::Nothing => Ok(container),
+        Action::WarnRunning => {
+            warn!(
+                "The Wayland socket changed, but '{lbx_name}' is running. Graphical applications \
+                 in it will only be able to connect once the container is stopped and entered \
+                 again."
+            );
+            Ok(container)
+        }
+        Action::MissingSocket(path) => bail!(
+            "The Wayland socket {} does not exist, so '{lbx_name}' can not be started. Start a \
+             Wayland session (or fix WAYLAND_DISPLAY) and try again.",
+            path.display()
+        ),
+        Action::Recreate => {
+            let Some(settings) = settings else {
+                warn!(
+                    "The Wayland socket changed, but there are no saved settings to recreate \
+                     '{lbx_name}' from. Run `litterbox build {lbx_name}` to rebuild it."
+                );
+                return Ok(container);
+            };
+
+            info!(
+                "The Wayland socket of '{lbx_name}' changed since the container was created; \
+                 recreating container..."
+            );
+
+            let container = recreate_container(lbx_name, &container, settings)?;
+
+            info!("Container recreated for the current Wayland socket.");
+
+            Ok(container)
+        }
     }
 }
 
