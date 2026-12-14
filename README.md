@@ -93,7 +93,7 @@ Finally you can then enter your Litterbox by running `litterbox enter LBX_NAME`.
 
 ### 4. Keys
 
-If you want SSH keys to be available inside a Litterbox, simply run `litterbox keys generate KEY_NAME` to genererate a random key. You can then attach it to a Litterbox by running `litterbox keys attach KEY_NAME LBX_NAME` and detach it again using `litterbox keys attach KEY_NAME`. You can also view the public key by running `litterbox keys print KEY_NAME`. When a key is attached to a Litterbox, it is available through an SSH agent socket and each attempted interaction with the agent prompts a confirmation window to pop up. Also note that the keys are stored in `~/Litterbox/keys.ron` and encrypted with a password that you chose.
+If you want SSH keys to be available inside a Litterbox, simply run `litterbox keys generate KEY_NAME` to genererate a random key. Running it again for an existing key offers to regenerate it, keeping its attachments. You can then attach it to a Litterbox by running `litterbox keys attach KEY_NAME LBX_NAME` and detach it again using `litterbox keys attach KEY_NAME`. You can also view the public key by running `litterbox keys print KEY_NAME`. When a key is attached to a Litterbox, it is available through an SSH agent socket and each attempted interaction with the agent prompts a confirmation window to pop up. Also note that the keys are stored in `~/Litterbox/keys.ron` and encrypted with a password that you chose.
 
 ### 5. Devices
 

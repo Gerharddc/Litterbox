@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use argon2::Argon2;
-use inquire::{MultiSelect, Password};
+use inquire::{Confirm, MultiSelect, Password};
 use log::debug;
 use russh::keys::{
-    Algorithm, PrivateKey, decode_secret_key,
+    Algorithm, EcdsaCurve, PrivateKey, decode_secret_key,
     pkcs8::{decode_pkcs8, encode_pkcs8_encrypted},
     ssh_key::LineEnding,
 };
@@ -21,7 +21,13 @@ use crate::{
 };
 
 fn generate_private_key() -> PrivateKey {
-    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("Ed25519 should be supported.")
+    PrivateKey::random(
+        &mut rand::rng(),
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        },
+    )
+    .expect("ECDSA P-384 should be supported.")
 }
 
 fn key_to_openssh(key: &PrivateKey) -> Result<String> {
@@ -208,12 +214,43 @@ impl Keys {
         self.keys.iter_mut().find(|key| key.name == key_name)
     }
 
+    /// Generate a new key, or offer to regenerate it if a key with this name already exists.
+    /// Regenerating keeps the key's name and the litterboxes it is attached to.
     pub fn generate(&mut self, key_name: &str) -> Result<()> {
-        if self.key_mut(key_name).is_some() {
-            bail!("Key \"{key_name}\" already exists.");
+        if self.key(key_name).is_none() {
+            let private_key = generate_private_key();
+            self.add(key_name, &private_key)?;
+
+            eprintln!("Generated key \"{key_name}\". Its public key is:");
+            println!("{}", private_key.public_key().to_openssh()?);
+            return Ok(());
         }
 
-        self.add(key_name, &generate_private_key())
+        let confirmed = Confirm::new(&format!(
+            "Key \"{key_name}\" already exists. Regenerate it? This permanently destroys the current private key."
+        ))
+        .with_default(false)
+        .prompt()?;
+        if !confirmed {
+            eprintln!("Aborted. Key \"{key_name}\" was not changed.");
+            return Ok(());
+        }
+
+        let private_key = generate_private_key();
+        let password = self.prompt_password()?;
+        let key = self.key_mut(key_name).expect("Key should exist");
+        key.encrypted_key = Key::encrypt(&private_key, &password);
+        let is_attached = !key.attached_litterboxes.is_empty();
+        self.save_to_file()?;
+
+        eprintln!("Regenerated key \"{key_name}\". Its new public key is:");
+        println!("{}", private_key.public_key().to_openssh()?);
+        eprintln!("N.B. update the public key wherever the old one was authorised!");
+        if is_attached {
+            eprintln!("N.B. running litterboxes won't be affected until they are restarted!!");
+        }
+
+        Ok(())
     }
 
     pub fn add(&mut self, key_name: &str, private_key: &PrivateKey) -> Result<()> {
