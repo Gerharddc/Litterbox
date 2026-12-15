@@ -2695,7 +2695,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "litterbox"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4518,7 +4518,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",
