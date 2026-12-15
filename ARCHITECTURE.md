@@ -64,6 +64,15 @@ A new short-livived process is spawned for each confirmation dialog. This is mai
 - The container entrypoint is `/lbx-init wait`, which blocks until the session lock file is empty; this is detected using inotify for efficient watching
 - If `xwayland-satellite` is present in `$PATH`, it is started as a background daemon; `DISPLAY` is passed as a positional argument if set
 
+**Re-creating:**
+
+Container configuration is baked into the podman container when it is created, so `litterbox enter` re-creates a stopped container (committing it to its image first, so changes made inside it are kept) when:
+
+- the saved settings changed (detected through the settings fingerprint stored in a container label), or
+- the Wayland socket that the container was created with is not the socket of the current session. The name of the compositor's socket can change between login sessions (e.g. `wayland-0` to `wayland-1`). The socket a container was created with is read from `podman inspect`, so no metadata is needed and containers created by older versions are handled too.
+
+A running container is never re-created; a warning is logged instead. If no Wayland session is available and the socket a container refers to does not exist, `enter` fails with a message naming the missing socket.
+
 **Stopping:**
 
 - When the daemon detects no active sessions, it exits
@@ -81,7 +90,7 @@ The isolation model restricts what the container can access:
 - `/session.lock` (host's session lock, read-only) → Used for waiting
 - `/tmp/ssh-agent.sock` → SSH agent socket for key access
 - `/tmp/pipewire-0` (optional) → PipeWire socket for audio
-- Wayland socket → Host's Wayland display
+- Wayland socket → Host's Wayland display (`$WAYLAND_DISPLAY`, relative to `$XDG_RUNTIME_DIR` unless it is an absolute path)
 
 **Isolation Boundaries:**
 

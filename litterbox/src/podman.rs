@@ -5,7 +5,6 @@ use log::{debug, warn};
 use nix::unistd::{getgid, getuid};
 use serde::Deserialize;
 use std::{
-    ffi::OsString,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -18,6 +17,7 @@ use crate::{
     keys::Keys,
     settings::LitterboxSettings,
     utils::{extract_stdout, podman_name, trace_arguments},
+    wayland::{self, WaylandSocket},
 };
 use crate::{
     files::{dockerfile_path, write_file},
@@ -210,6 +210,24 @@ pub fn get_image(lbx_name: &str) -> Result<Option<Image>> {
     }
 }
 
+/// The directory that the container's runtime directory (`XDG_RUNTIME_DIR`)
+/// is set to. `--userns=keep-id` is used, so the user inside the container has
+/// the same uid as on the host.
+pub fn container_runtime_dir() -> PathBuf {
+    PathBuf::from(format!("/run/user/{}", getuid()))
+}
+
+/// The host path of the Wayland socket that an existing container was created
+/// with, or `None` if it does not have one.
+pub fn get_container_wayland_socket(container_id: &str) -> Result<Option<PathBuf>> {
+    let mut cmd = Command::new("podman");
+    cmd.args(["inspect", "--type", "container", container_id]);
+    trace_arguments(&cmd);
+    let output = cmd.output().context("Failed to run podman command")?;
+
+    wayland::recorded_socket(extract_stdout(&output)?, &container_runtime_dir())
+}
+
 /// Ensure the host-side prerequisites for creating a container exist.
 ///
 /// This runs before an existing container is committed or replaced so that a
@@ -371,12 +389,9 @@ pub fn create_container(
 ) -> Result<()> {
     validate_container_prerequisites()?;
 
-    // --userns=keep-id is used, so this is fine to be used in the container.
-    let uid = getuid();
-
-    let rt_dir = PathBuf::from(&format!("/run/user/{uid}"));
-    let wayland_display = env::wayland_display()?;
-    let host_rt_dir = env::xdg_runtime_dir()?;
+    let rt_dir = container_runtime_dir();
+    let wayland_socket = WaylandSocket::from_env()?
+        .context("Environment variable WAYLAND_DISPLAY is not defined")?;
 
     let lbx_home_path = files::lbx_home_path(lbx_name)?;
     fs::create_dir_all(&lbx_home_path).context("Failed to create litterbox home directory")?;
@@ -407,7 +422,7 @@ pub fn create_container(
         &format!("XDG_RUNTIME_DIR={}", rt_dir.to_string_lossy()),
     ]);
     cmd.args(["--env", "XDG_SESSION_TYPE=wayland"]);
-    cmd.args(["--env", &format!("WAYLAND_DISPLAY={wayland_display}")]);
+    cmd.args(["--env", &wayland_socket.env_arg()]);
     cmd.args(["--hostname", &format!("lbx-{lbx_name}")]);
     cmd.args(["--label", &format!("work.litterbox.name={lbx_name}")]);
     cmd.args([
@@ -440,16 +455,8 @@ pub fn create_container(
     cmd.arg("--volume");
     cmd.arg(ssh_sock_mount);
 
-    let mut wayland_display_mount = OsString::from(&host_rt_dir);
-    wayland_display_mount.push("/");
-    wayland_display_mount.push(&wayland_display);
-    wayland_display_mount.push(":");
-    wayland_display_mount.push(&rt_dir);
-    wayland_display_mount.push("/");
-    wayland_display_mount.push(&wayland_display);
-
     cmd.arg("--volume");
-    cmd.arg(wayland_display_mount);
+    cmd.arg(wayland_socket.volume_arg(&rt_dir));
 
     let mut home_mount = lbx_home_path.into_os_string();
     home_mount.push(":/home/");
@@ -669,4 +676,32 @@ pub async fn wait_for_podman_async(child: &mut tokio::process::Child) -> Result<
     let res = child.wait().await.context("Failed to run podman command")?;
     ensure!(res.success(), "Podman command failed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `podman ps` output of a container created before the settings label
+    // existed (or by a version that did not record anything about the Wayland
+    // socket) must keep parsing.
+    #[test]
+    fn parses_containers_created_by_older_versions() {
+        let json = r#"[{
+            "Id": "61b49059ccf0",
+            "Image": "localhost/lbx-browse:latest",
+            "ImageID": "abc",
+            "Names": ["lbx-browse"],
+            "Labels": { "work.litterbox.name": "browse" },
+            "State": "exited",
+            "Status": "Exited (0) 3 weeks ago"
+        }]"#;
+
+        let Containers(containers) = serde_json::from_str(json).unwrap();
+
+        assert_eq!(containers.len(), 1);
+        assert_eq!(containers[0].labels.name, "browse");
+        assert_eq!(containers[0].labels.settings, None);
+        assert_eq!(containers[0].state, ContainerState::Exited);
+    }
 }

@@ -273,3 +273,48 @@ impl LitterboxSettings {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> LitterboxSettings {
+        LitterboxSettings {
+            version: 1,
+            support_ping: false,
+            support_tuntap: false,
+            packet_forwarding: false,
+            expose_pipewire: false,
+            keep_groups: false,
+            enable_kvm: false,
+            expose_kfd: false,
+            unconfine_seccomp: false,
+            unconfine_landlock: false,
+            shm_size_gb: None,
+            network_mode: NetworkMode::Pasta,
+            custom_podman_args: None,
+        }
+    }
+
+    // The fingerprint decides when `enter` replaces an existing container. It
+    // must only depend on the saved settings, so that things that vary between
+    // login sessions (like the Wayland socket) never change it and cause every
+    // container to be re-created.
+    #[test]
+    fn fingerprint_only_depends_on_the_settings() {
+        assert_eq!(settings().fingerprint(), settings().fingerprint());
+
+        let mut changed = settings();
+        changed.expose_pipewire = true;
+        assert_ne!(settings().fingerprint(), changed.fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_survives_a_round_trip_through_ron() {
+        let original = settings();
+        let ron = ron::ser::to_string(&original).unwrap();
+        let loaded: LitterboxSettings = ron::from_str(&ron).unwrap();
+
+        assert_eq!(original.fingerprint(), loaded.fingerprint());
+    }
+}

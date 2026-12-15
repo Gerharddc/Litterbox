@@ -12,6 +12,7 @@ mod podman;
 mod settings;
 mod template;
 mod utils;
+mod wayland;
 
 /// Simple sandbox utility aimed at software development
 #[derive(Parser, Debug)]
