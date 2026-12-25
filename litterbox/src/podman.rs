@@ -16,6 +16,7 @@ use crate::{
     env,
     files::{self, SshSockFile},
     keys::Keys,
+    mounts,
     settings::LitterboxSettings,
     utils::{extract_stdout, podman_name, trace_arguments},
 };
@@ -71,6 +72,11 @@ pub struct ContainerLabels {
     /// Fingerprint of the settings this container was created with.
     #[serde(rename = "work.litterbox.settings", default)]
     pub settings: Option<String>,
+
+    /// Set when the container was created with the shared mount used for
+    /// dynamically mounted project directories.
+    #[serde(rename = "work.litterbox.shared", default)]
+    pub shared: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -381,6 +387,15 @@ pub fn create_container(
     let lbx_home_path = files::lbx_home_path(lbx_name)?;
     fs::create_dir_all(&lbx_home_path).context("Failed to create litterbox home directory")?;
 
+    // The home directory is mounted over the image's home, so the target for
+    // the shared mount must exist inside the home directory itself.
+    fs::create_dir_all(lbx_home_path.join("shared"))
+        .context("Failed to create shared directory in the Litterbox home")?;
+
+    let lbx_shared_host_path = mounts::shared_dir(lbx_name)?;
+    let shared_propagation_ready = mounts::propagation_ready(&lbx_shared_host_path)
+        .context("Failed to inspect mount propagation for the Litterbox mount directory")?;
+
     // podman needs these bind-mount sources to exist before the container is
     // created. Existing files/sockets are left untouched.
     files::ensure_ssh_sock_placeholder(lbx_name)?;
@@ -413,6 +428,17 @@ pub fn create_container(
     cmd.args([
         "--label",
         &format!("work.litterbox.settings={}", settings.fingerprint()),
+    ]);
+    cmd.args([
+        "--label",
+        &format!(
+            "work.litterbox.shared={}",
+            if shared_propagation_ready {
+                mounts::SHARED_MOUNT_LABEL
+            } else {
+                mounts::SHARED_MOUNT_CONFIGURED
+            }
+        ),
     ]);
     cmd.args(["--name", container_name]);
     cmd.args(["--network", settings.network_mode.podman_args()]);
@@ -457,6 +483,20 @@ pub fn create_container(
 
     cmd.arg("--volume");
     cmd.arg(home_mount);
+
+    // Project directories are bind mounted below this directory on the host
+    // and propagate into the container.
+    let mut shared_mount = lbx_shared_host_path.into_os_string();
+    shared_mount.push(":");
+    shared_mount.push(mounts::CONTAINER_SHARED_DIR);
+    shared_mount.push(if shared_propagation_ready {
+        ":ro,rslave"
+    } else {
+        ":ro"
+    });
+
+    cmd.arg("--volume");
+    cmd.arg(shared_mount);
 
     match GpuDevice::try_detect() {
         Some(dev) => {
@@ -589,6 +629,8 @@ pub fn delete_litterbox(lbx_name: &str) -> Result<()> {
         return Ok(());
     }
 
+    // Keep the lock file in place: another enter may already be waiting on it.
+    let mount_lock = mounts::lock(lbx_name)?;
     let mut cmd = Command::new("podman");
     cmd.args(["rm", &container_id]);
     trace_arguments(&cmd);
@@ -596,6 +638,11 @@ pub fn delete_litterbox(lbx_name: &str) -> Result<()> {
 
     wait_for_podman(child)?;
     info!("Container for Litterbox deleted!");
+
+    if let Err(cause) = files::mounts_dir_path(lbx_name).and_then(|path| mounts::cleanup_all(&path))
+    {
+        warn!("Failed to clean up dynamic project mounts: {cause:#}");
+    }
 
     let image_details =
         get_image(lbx_name)?.ok_or_else(|| anyhow!("No image found for {}", lbx_name))?;
@@ -606,6 +653,7 @@ pub fn delete_litterbox(lbx_name: &str) -> Result<()> {
 
     wait_for_podman(child)?;
     info!("Image for Litterbox deleted!");
+    drop(mount_lock);
 
     let home_path = files::lbx_home_path(lbx_name)?;
     if home_path.exists() {

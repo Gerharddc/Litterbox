@@ -62,6 +62,19 @@ pub fn session_lock_path(lbx_name: &str) -> Result<PathBuf> {
     path_relative_to_lbx_root(&format!(".session-{lbx_name}.lock"))
 }
 
+/// Host directory that holds the dynamically mounted project directories for
+/// a Litterbox. It is bind-mounted into the container at
+/// [`crate::mounts::CONTAINER_SHARED_DIR`].
+pub fn mounts_dir_path(lbx_name: &str) -> Result<PathBuf> {
+    path_relative_to_lbx_root(&format!("mounts/{lbx_name}"))
+}
+
+/// Serialises mount changes for a Litterbox across concurrent `enter`
+/// invocations.
+pub fn mount_lock_path(lbx_name: &str) -> Result<PathBuf> {
+    path_relative_to_lbx_root(&format!(".mounts-{lbx_name}.lock"))
+}
+
 pub fn daemon_log_file(lbx_name: &str) -> Result<File> {
     let path = path_relative_to_lbx_root(&format!("logs/daemon-{lbx_name}.log"))?;
     let output_dir = path.parent().expect("Path should have parent.");
