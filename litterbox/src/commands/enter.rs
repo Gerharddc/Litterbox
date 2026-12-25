@@ -93,6 +93,10 @@ impl Command {
     pub fn run(self) -> Result<()> {
         use std::process::Command;
 
+        let requested_mounts = mounts::resolve(&self.mount)?;
+        // Serialise container re-creation, session registration and mount changes.
+        let mount_lock = mounts::lock(&self.name)?;
+
         let mut container = match get_container(&self.name)? {
             Some(container) => container,
             None => {
@@ -128,57 +132,34 @@ impl Command {
             }
         };
 
-        let requested_mounts = mounts::resolve(&self.mount)?;
-        let shared_host_dir = mounts::shared_dir(&self.name)?;
+        let shared_setup = if requested_mounts.is_empty() {
+            None
+        } else {
+            let shared = mounts::shared_dir(&self.name)?;
+            (container.labels.shared.as_deref() != Some(mounts::SHARED_MOUNT_LABEL)
+                || !mounts::propagation_ready(&shared)?)
+            .then_some(shared)
+        };
+        let settings = LitterboxSettings::load(&self.name)?;
+        let container_running = is_container_running(&self.name)?;
+        ensure!(
+            shared_setup.is_none() || !container_running,
+            "This Litterbox does not currently have working dynamic mount support. Exit all \
+             of its sessions and run `litterbox enter {} --mount` again to recreate it.",
+            self.name
+        );
 
-        let propagation_ready =
-            !requested_mounts.is_empty() && mounts::propagation_ready(&shared_host_dir)?;
+        let settings_changed = settings.as_ref().is_some_and(|settings| {
+            container.labels.settings.as_deref() != Some(settings.fingerprint().as_str())
+        });
 
-        let shared_ready = container.labels.shared.as_deref() == Some(mounts::SHARED_MOUNT_LABEL);
-        let needs_shared_setup =
-            !requested_mounts.is_empty() && (!shared_ready || !propagation_ready);
-
-        if needs_shared_setup {
-            ensure!(
-                !is_container_running(&self.name)?,
-                "This Litterbox does not currently have working dynamic mount support. Exit all \
-                 of its sessions and run `litterbox enter {} --mount` again to recreate it.",
+        if container_running && settings_changed {
+            warn!(
+                "The settings for '{}' changed, but the container is running. The new \
+                 settings will be applied the next time the container is stopped.",
                 self.name
             );
-
-            mounts::ensure_propagation(&shared_host_dir)?;
-        }
-
-        // Container configuration (network mode, capabilities, etc.) is baked
-        // into the podman container at creation time. Reload the settings on
-        // every enter so that edits to the RON file take effect without having
-        // to run `litterbox build` again.
-        let settings = LitterboxSettings::load(&self.name)?;
-        let mut recreated = false;
-
-        if let Some(settings) = settings.as_ref()
-            && container.labels.settings.as_deref() != Some(settings.fingerprint().as_str())
-        {
-            if is_container_running(&self.name)? {
-                warn!(
-                    "The settings for '{}' changed, but the container is running. The new \
-                     settings will be applied the next time the container is stopped.",
-                    self.name
-                );
-            } else {
-                info!(
-                    "Settings for '{}' changed; recreating container...",
-                    self.name
-                );
-
-                container = recreate_container(&self.name, &container, settings)?;
-                recreated = true;
-
-                info!("Container recreated with the new settings.");
-            }
-        }
-
-        if needs_shared_setup && !recreated {
+        } else if shared_setup.is_some() || settings_changed {
             let settings = settings.as_ref().ok_or_else(|| {
                 anyhow!(
                     "Cannot recreate '{0}' to enable dynamic mounts because its settings file is \
@@ -186,12 +167,14 @@ impl Command {
                     self.name
                 )
             })?;
-
-            info!("Recreating '{}' to enable dynamic mounts...", self.name);
-
+            if let Some(shared) = shared_setup {
+                mounts::ensure_propagation(&shared)?;
+            }
+            info!(
+                "Recreating '{}' to apply settings and mount support...",
+                self.name
+            );
             container = recreate_container(&self.name, &container, settings)?;
-
-            info!("Container recreated with dynamic mount support.");
         }
 
         let shared_configured = container.labels.shared.is_some();
@@ -203,22 +186,14 @@ impl Command {
             self.name
         );
 
-        let container_id = container.id.clone();
+        let container_id = container.id;
         let session_lock = files::session_lock_path(&self.name)?;
         let my_pid = Pid::this();
-
-        // Serialise session registration and mount changes. This prevents two
-        // concurrent `enter` calls from removing each other's mounts while the
-        // container is stopped.
-        let mount_lock = mounts::lock(&self.name)?;
         files::cleanup_dead_pids_from_session_lockfile(&session_lock)?;
-
-        let other_sessions = !files::read_pids_from_session_lockfile(&session_lock)?.is_empty();
-        let container_running = is_container_running(&self.name)?;
 
         // A stopped container gets a clean mount set. While the container is
         // running, mounts are shared by all of its sessions and are kept.
-        if !container_running && !other_sessions {
+        if !container_running && files::read_pids_from_session_lockfile(&session_lock)?.is_empty() {
             mounts::cleanup_stale(&self.name)?;
         }
 
@@ -256,7 +231,7 @@ impl Command {
             Vec::new()
         };
 
-        if shared_configured || !requested_mounts.is_empty() {
+        if shared_configured {
             allow_paths.insert(0, PathBuf::from(mounts::CONTAINER_SHARED_DIR));
         }
 

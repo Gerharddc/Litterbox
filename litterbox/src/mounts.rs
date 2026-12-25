@@ -14,8 +14,9 @@ use nix::fcntl::{Flock, FlockArg};
 use shared::mountinfo;
 use std::{
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
+    io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
@@ -147,7 +148,10 @@ pub fn ensure_propagation(shared_dir: &Path) -> Result<()> {
         mount_bind(shared_dir, shared_dir)?;
     }
 
-    make_rshared(shared_dir)?;
+    sudo(
+        "mount",
+        &[OsStr::new("--make-rshared"), shared_dir.as_os_str()],
+    )?;
 
     ensure!(
         propagation_ready(shared_dir)?,
@@ -163,17 +167,7 @@ pub fn ensure_propagation(shared_dir: &Path) -> Result<()> {
 /// Mounts are kept for the lifetime of a running container, so this is only
 /// called when the container is stopped and no other sessions are active.
 pub fn cleanup_stale(lbx_name: &str) -> Result<()> {
-    let shared = shared_dir(lbx_name)?;
-    if descendant_mounts(&shared)?.is_empty() {
-        return Ok(());
-    }
-
-    eprintln!(
-        "Root permissions are required to remove stale project mounts from this Litterbox. \
-         Please enter your password if prompted."
-    );
-
-    unmount_descendants(&shared)
+    unmount_projects(&shared_dir(lbx_name)?, false)
 }
 
 /// Mount the requested directories and return the container paths that should
@@ -245,41 +239,24 @@ pub fn apply(lbx_name: &str, requested: &[ResolvedMount]) -> Result<Vec<PathBuf>
         .collect()
 }
 
-/// Remove all project mounts and the shared directory for a Litterbox.
-///
-/// Used when deleting a Litterbox.
-pub fn cleanup_all(lbx_name: &str) -> Result<()> {
-    let path = files::mounts_dir_path(lbx_name)?;
-    if !path.exists() {
-        return Ok(());
+/// Unmount the project tree, then remove its empty mount point directories.
+pub fn cleanup_all(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => ensure!(metadata.is_dir(), "{path:?} is not a mount directory"),
+        Err(cause) if cause.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(cause) => return Err(cause).with_context(|| format!("Failed to inspect {path:?}")),
     }
-
-    let shared = fs::canonicalize(&path)
+    let shared = fs::canonicalize(path)
         .with_context(|| format!("Failed to resolve mount directory {path:?}"))?;
+    unmount_projects(&shared, true)?;
 
-    if !descendant_mounts(&shared)?.is_empty() {
-        eprintln!(
-            "Root permissions are required to remove the project mounts for this Litterbox. \
-             Please enter your password if prompted."
-        );
+    // Never recursively delete: a directory may expose host project files.
+    for entry in fs::read_dir(&shared)? {
+        let target = entry?.path();
+        fs::remove_dir(&target)
+            .with_context(|| format!("Failed to remove mount point {target:?}"))?;
     }
-
-    unmount_descendants(&shared)?;
-
-    if mountinfo::is_mount_point(&shared)? {
-        eprintln!(
-            "Root permissions are required to remove the Litterbox mount directory. \
-             Please enter your password if prompted."
-        );
-        umount(&shared)?;
-    }
-
-    if path.exists() {
-        fs::remove_dir_all(&path)
-            .with_context(|| format!("Failed to remove mount directory {path:?}"))?;
-    }
-
-    Ok(())
+    fs::remove_dir(&shared).with_context(|| format!("Failed to remove mount directory {shared:?}"))
 }
 
 fn direct_child_mounts(shared: &Path) -> Result<Vec<PathBuf>> {
@@ -295,37 +272,36 @@ fn direct_child_mounts(shared: &Path) -> Result<Vec<PathBuf>> {
     Ok(result)
 }
 
-fn descendant_mounts(shared: &Path) -> Result<Vec<PathBuf>> {
+fn unmount_projects(shared: &Path, include_shared: bool) -> Result<()> {
     let mounts = mountinfo::read_mountinfo().context("Failed to read /proc/self/mountinfo")?;
-    let mut result: Vec<PathBuf> = mounts
-        .into_iter()
-        .filter(|mount| mount.mount_point != shared && mount.mount_point.starts_with(shared))
-        .map(|mount| mount.mount_point)
-        .collect();
-
-    // Unmount children before their parents.
-    result.sort_by_key(|mount_point| std::cmp::Reverse(mount_point.components().count()));
-    Ok(result)
+    let mount_points = mounts.into_iter().map(|mount| mount.mount_point);
+    for path in unmount_roots(shared, include_shared, mount_points) {
+        info!("Unmounting {path:?} and its submounts");
+        sudo(
+            "umount",
+            &[
+                OsStr::new("--recursive"),
+                OsStr::new("--"),
+                path.as_os_str(),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
-fn unmount_descendants(shared: &Path) -> Result<()> {
-    let mounts = descendant_mounts(shared)?;
-    if mounts.is_empty() {
-        return Ok(());
-    }
-
-    for mount_point in mounts {
-        info!("Unmounting stale project mount {mount_point:?}");
-        umount(&mount_point).with_context(|| format!("Failed to unmount {mount_point:?}"))?;
-    }
-
-    let remaining = descendant_mounts(shared)?;
-    ensure!(
-        remaining.is_empty(),
-        "Some project mounts could not be unmounted: {remaining:?}"
-    );
-
-    Ok(())
+fn unmount_roots(
+    shared: &Path,
+    include_shared: bool,
+    mount_points: impl Iterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    // A recursive unmount needs a mount point. If the shared directory is
+    // not one, unmount each top-level subtree instead.
+    let mut roots: Vec<_> = mount_points
+        .filter(|path| path.starts_with(shared) && (include_shared || path != shared))
+        .collect();
+    roots.sort_unstable();
+    roots.dedup_by(|child, root| child.starts_with(root));
+    roots
 }
 
 fn ensure_target_dir(target: &Path) -> Result<()> {
@@ -340,7 +316,7 @@ fn ensure_target_dir(target: &Path) -> Result<()> {
                 "Mount target {target:?} is not a directory"
             );
         }
-        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+        Err(cause) if cause.kind() == ErrorKind::NotFound => {
             fs::create_dir(target)
                 .with_context(|| format!("Failed to create mount target {target:?}"))?;
         }
@@ -370,43 +346,24 @@ fn ensure_same_inode(source: &Path, target: &Path) -> Result<()> {
 }
 
 fn mount_bind(source: &Path, target: &Path) -> Result<()> {
-    let mut cmd = Command::new("sudo");
-    cmd.arg("mount").arg("--bind").arg(source).arg(target);
-    trace_arguments(&cmd);
-
-    let status = cmd.status().context("Failed to run `sudo mount --bind`")?;
-    ensure!(
-        status.success(),
-        "`sudo mount --bind {source:?} {target:?}` failed"
-    );
-
-    Ok(())
+    sudo(
+        "mount",
+        &[OsStr::new("--bind"), source.as_os_str(), target.as_os_str()],
+    )
 }
 
-fn make_rshared(path: &Path) -> Result<()> {
+fn sudo(command: &str, args: &[&OsStr]) -> Result<()> {
     let mut cmd = Command::new("sudo");
-    cmd.arg("mount").arg("--make-rshared").arg(path);
+    cmd.arg(command).args(args);
     trace_arguments(&cmd);
 
     let status = cmd
         .status()
-        .context("Failed to run `sudo mount --make-rshared`")?;
+        .with_context(|| format!("Failed to run `sudo {command}`"))?;
     ensure!(
         status.success(),
-        "`sudo mount --make-rshared {path:?}` failed"
+        "`sudo {command}` with arguments {args:?} failed"
     );
-
-    Ok(())
-}
-
-fn umount(path: &Path) -> Result<()> {
-    let mut cmd = Command::new("sudo");
-    cmd.arg("umount").arg("--").arg(path);
-    trace_arguments(&cmd);
-
-    let status = cmd.status().context("Failed to run `sudo umount`")?;
-    ensure!(status.success(), "`sudo umount {path:?}` failed");
-
     Ok(())
 }
 
@@ -423,6 +380,52 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn unmounts_the_shared_root_only_when_requested_and_mounted() {
+        let shared = Path::new("/mounts/dev");
+        let children = [
+            "/mounts/dev/a/submount",
+            "/mounts/dev/ab",
+            "/mounts/dev/a",
+            "/mounts/dev/a",
+            "/mounts/developer/unrelated",
+        ];
+        let mounted = || {
+            children
+                .into_iter()
+                .chain(["/mounts/dev"])
+                .map(PathBuf::from)
+        };
+        let expected = [
+            PathBuf::from("/mounts/dev/a"),
+            PathBuf::from("/mounts/dev/ab"),
+        ];
+
+        assert_eq!(unmount_roots(shared, true, mounted()), [shared]);
+        assert_eq!(unmount_roots(shared, false, mounted()), expected);
+        assert_eq!(
+            unmount_roots(shared, true, children.into_iter().map(PathBuf::from)),
+            expected
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_empty_mount_points_but_preserves_nonempty_ones() {
+        let root = test_root("cleanup");
+        let target = root.join("project");
+        let project_file = target.join("keep");
+        fs::create_dir(&target).unwrap();
+        fs::write(&project_file, b"project data").unwrap();
+
+        assert!(cleanup_all(&root).is_err());
+        assert_eq!(fs::read(&project_file).unwrap(), b"project data");
+
+        fs::remove_file(project_file).unwrap();
+        cleanup_all(&root).unwrap();
+        assert!(!root.exists());
+        cleanup_all(&root).unwrap();
     }
 
     #[test]

@@ -53,6 +53,7 @@ pub fn ensure_ssh_sock_placeholder(lbx_name: &str) -> Result<()> {
 pub fn ensure_session_lock_file(lbx_name: &str) -> Result<()> {
     ensure_file_exists(&session_lock_path(lbx_name)?)
 }
+
 pub fn daemon_lock_path(lbx_name: &str) -> Result<PathBuf> {
     path_relative_to_lbx_root(&format!(".daemon-{lbx_name}.lock"))
 }

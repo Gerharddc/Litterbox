@@ -143,10 +143,10 @@ This allows multiple concurrent sessions (e.g., multiple terminals) to share one
 
 When a user runs `litterbox enter NAME`:
 
-1. **Container Check** - Verify the container exists; if a previous re-creation removed it, recreate it from the existing image and saved settings.
-2. **Mount Support Preparation** - When `--mount` is used, resolve the sources and verify that the host shared directory has shared propagation. If necessary, make it a shared mount with `sudo` and recreate a stopped container so that it can be created with `rslave`.
-3. **Settings Reload** - Re-read `~/Litterbox/definitions/NAME.ron`. If it differs from the `work.litterbox.settings` fingerprint label recorded on the container and the container is stopped, commit the container's filesystem to its image and recreate the container with the new settings. Running containers are left untouched; their settings are applied on the next re-creation.
-4. **Mount Lock and Session Registration** - Take a per-Litterbox mount lock, clean dead PIDs from the session lockfile, remove stale project mounts if the container is stopped, and add the terminal's PID to the session lockfile.
+1. **Container Check** - Take the per-Litterbox mount lock and verify the container exists; if a previous re-creation removed it, recreate it from the existing image and saved settings.
+2. **Mount Support Preparation** - When `--mount` is used, verify that the host shared directory has shared propagation. If setup is needed, require the container to be stopped and configure the shared mount with `sudo`.
+3. **Settings Reload and Re-creation** - Re-read `~/Litterbox/definitions/NAME.ron`. If settings changed or mount support needs enabling, commit the stopped container's filesystem to its image and recreate it once. Settings changes for a running container are deferred.
+4. **Session Registration** - Clean dead PIDs from the session lockfile, remove stale project mounts if the container is stopped, and add the terminal's PID to the session lockfile.
 5. **Container and Daemon Start** - Start the daemon if necessary (it binds the SSH agent socket) and start the container if it is not running.
 6. **Project Mounts** - Bind-mount the requested projects into the host shared directory. The container's slave mount receives them immediately.
 7. **Entrypoint** - Run `/lbx-init entrypoint --allow ...` to add Landlock rules for the visible mounts, initialize the user's home directory (only on first entry), and enter the default shell.

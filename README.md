@@ -117,9 +117,9 @@ litterbox enter LBX_NAME --mount /path/to/one --mount /path/to/two
 
 Only the directories you explicitly mount become visible. Other projects that stay unmounted remain inaccessible to the container.
 
-The host-side bind mounts require root privileges, so Litterbox uses `sudo` for them (the same way `litterbox device` creates device nodes). The first `--mount` on a Litterbox that was created without dynamic mount support recreates the container, preserving its filesystem state. If the container is still running, exit all of its sessions first so that it can be recreated safely.
+Run Litterbox and Podman as your regular user. Project sharing uses `sudo` only for host-side mount setup, bind mounts, and unmounts. The first `--mount` on a Litterbox that was created without dynamic mount support recreates the container, preserving its filesystem state. If the container is still running, exit all of its sessions first so that it can be recreated safely.
 
-Mounts are kept for the lifetime of the running container and are shared by all terminals attached to that Litterbox. They are cleaned up the next time the stopped Litterbox is entered, before the new set of mounts is applied. The shared directory itself is read-only inside the container; only the explicitly mounted project directories are writable. Landlock grants each terminal access to the mounts that exist when it starts, so a terminal that was already open before another terminal added a mount may need to be restarted to access the new project.
+Mounts are kept for the lifetime of the running container and are shared by all terminals attached to that Litterbox. They are unmounted when the Litterbox is deleted or when it is next entered while stopped. The shared directory itself is read-only inside the container; only the explicitly mounted project directories are writable. Landlock grants each terminal access to the mounts that exist when it starts, so a terminal that was already open before another terminal added a mount may need to be restarted to access the new project.
 
 ## Comparison to alternatives
 

@@ -230,6 +230,7 @@ pub fn validate_container_prerequisites() -> Result<()> {
 
     Ok(())
 }
+
 /// Commit the container's filesystem to `image_name` so that changes made
 /// inside the container survive the re-creation needed to apply new settings.
 pub fn commit_container(container_id: &str, image_name: &str) -> Result<()> {
@@ -375,6 +376,7 @@ pub fn create_container(
     settings: &LitterboxSettings,
 ) -> Result<()> {
     validate_container_prerequisites()?;
+
     // --userns=keep-id is used, so this is fine to be used in the container.
     let uid = getuid();
 
@@ -627,6 +629,8 @@ pub fn delete_litterbox(lbx_name: &str) -> Result<()> {
         return Ok(());
     }
 
+    // Keep the lock file in place: another enter may already be waiting on it.
+    let mount_lock = mounts::lock(lbx_name)?;
     let mut cmd = Command::new("podman");
     cmd.args(["rm", &container_id]);
     trace_arguments(&cmd);
@@ -634,6 +638,11 @@ pub fn delete_litterbox(lbx_name: &str) -> Result<()> {
 
     wait_for_podman(child)?;
     info!("Container for Litterbox deleted!");
+
+    if let Err(cause) = files::mounts_dir_path(lbx_name).and_then(|path| mounts::cleanup_all(&path))
+    {
+        warn!("Failed to clean up dynamic project mounts: {cause:#}");
+    }
 
     let image_details =
         get_image(lbx_name)?.ok_or_else(|| anyhow!("No image found for {}", lbx_name))?;
@@ -644,18 +653,7 @@ pub fn delete_litterbox(lbx_name: &str) -> Result<()> {
 
     wait_for_podman(child)?;
     info!("Image for Litterbox deleted!");
-
-    // The container is gone, so the project mounts can be removed. This is
-    // best-effort: failing to clean up the host mounts must not prevent the
-    // rest of the deletion from succeeding.
-    let cleanup = mounts::lock(lbx_name).and_then(|_lock| mounts::cleanup_all(lbx_name));
-    if let Err(cause) = cleanup {
-        warn!("Failed to clean up dynamic project mounts: {cause:#}");
-    }
-
-    if let Ok(path) = files::mount_lock_path(lbx_name) {
-        let _ = fs::remove_file(path);
-    }
+    drop(mount_lock);
 
     let home_path = files::lbx_home_path(lbx_name)?;
     if home_path.exists() {
