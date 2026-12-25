@@ -161,7 +161,7 @@ impl agent::server::Agent for AskAgent {
 pub async fn start_ssh_agent(lbx_name: &str, agent_state: Arc<AgentState>) -> Result<PathBuf> {
     let litterbox_path = litterbox_binary_path();
 
-    let ssh_sock = SshSockFile::new(lbx_name, false)?;
+    let ssh_sock = SshSockFile::new(lbx_name)?;
     let agent_path = ssh_sock.path().to_owned();
 
     let ssh_sock_path = ssh_sock.path();

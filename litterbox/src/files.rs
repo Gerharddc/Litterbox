@@ -167,20 +167,14 @@ pub struct SshSockFile {
 }
 
 impl SshSockFile {
-    pub fn new(lbx_name: &str, create_empty_placeholder: bool) -> Result<Self> {
+    pub fn new(lbx_name: &str) -> Result<Self> {
         let path = ssh_sock_path(lbx_name)?;
-        let path_ref = &path;
-
-        if fs::exists(path_ref)? {
-            log::warn!("Deleting old SSH socket: {:#?}", path_ref);
-            fs::remove_file(path_ref)?;
+        if fs::exists(&path)? {
+            log::warn!("Deleting old SSH socket: {path:#?}");
+            fs::remove_file(&path)?;
         } else {
-            let ssh_dir = path_ref.parent().expect("SSH path should have parent.");
+            let ssh_dir = path.parent().expect("SSH path should have parent.");
             fs::create_dir_all(ssh_dir)?;
-
-            if create_empty_placeholder {
-                fs::File::create(path_ref)?;
-            }
         }
 
         Ok(Self { path })

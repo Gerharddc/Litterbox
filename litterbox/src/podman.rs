@@ -13,8 +13,7 @@ use std::{
 };
 
 use crate::{
-    env,
-    files::{self, SshSockFile},
+    env, files,
     keys::Keys,
     settings::LitterboxSettings,
     utils::{extract_stdout, podman_name, trace_arguments},
@@ -341,18 +340,7 @@ pub fn build_litterbox(lbx_name: &str) -> Result<()> {
         None => podman_name(lbx_name),
     };
 
-    let _ssh_sock = SshSockFile::new(lbx_name, true)?;
     let settings = LitterboxSettings::load_or_prompt(lbx_name)?;
-
-    let session_lock_file_path = files::session_lock_path(lbx_name)?;
-
-    if let Some(parent) = session_lock_file_path.parent() {
-        fs::create_dir_all(parent)
-            .context("Failed to create session lock file parent directory")?;
-    }
-
-    fs::File::create(&session_lock_file_path).context("Failed to create session lock file")?;
-
     create_container(lbx_name, &container_name, &image_id, &settings)?;
 
     Ok(())
@@ -381,8 +369,8 @@ pub fn create_container(
     let lbx_home_path = files::lbx_home_path(lbx_name)?;
     fs::create_dir_all(&lbx_home_path).context("Failed to create litterbox home directory")?;
 
-    // podman needs these bind-mount sources to exist before the container is
-    // created. Existing files/sockets are left untouched.
+    // Podman needs these bind-mount sources before creation. Leave the live
+    // agent socket and session lockfile alone if they already exist.
     files::ensure_ssh_sock_placeholder(lbx_name)?;
     files::ensure_session_lock_file(lbx_name)?;
 
